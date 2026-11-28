@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # **************************************************************
 #  Taskparts counterpart of parlaylib/sandbox/delaunay_scheduler_testing.cpp:
-#  measures how "non-greedy" delaunay_nativeforkjoin is, over several
-#  runs, for a range of input sizes and worker counts.
+#  measures how "non-greedy" delaunay_nativeforkjoin and
+#  reduce_nativeforkjoin are, over several runs, for a range of input
+#  sizes and worker counts.
 #
 #  Usage (from taskparts-fork/benchmark):
 #    script/delaunay_nongreedy.sh [--procs 4,8,16,32,64] [--nmin 100] [--nmax 1e7]
-#                                 [--runs 5] [--out trace_results] [--grid]
-#                                 [--window-ns 400] [--bin bin/delaunay_nativeforkjoin.log]
+#                                 [--runs 5] [--algos delaunay,reduce]
+#                                 [--out trace_results] [--grid] [--window-ns 400]
+#                                 [--bin bin/<algo>_nativeforkjoin.log]
 #                                 [--build] [--cxx clang++] [--keep-events]
 #                                 [--timeout SECS]
 #
@@ -17,12 +19,15 @@
 #  and then, if parlaylib/sandbox/analyze_traces.py is found, writes
 #  <out>/summary.csv and <out>/non_greediness.txt from it.
 #
-#  --grid        also write <out>/raw/delaunay/p<P>/n<n>/run<r>.grid.txt
+#  --algos       comma-separated, from delaunay and reduce (default: delaunay);
+#                each algo runs bin/<algo>_nativeforkjoin.log
+#  --bin         binary to run instead (only with a single algo)
+#  --grid        also write <out>/raw/<algo>/p<P>/n<n>/run<r>.grid.txt
 #                (readable by analyze_traces.py --grid) and run<r>.json
 #  --keep-events also keep the raw run<r>.events.txt traces there (large:
 #                ~100MB for n=1e5 at 4 workers)
 #  --window-ns   sample window; 400 matches parlay's PARLAY_TRACE_SAMPLE_PERIOD_NS
-#  --build       build the binary first with `make <bin> CXX=<cxx>`; the
+#  --build       build the binaries first with make, using CXX=<cxx>; the
 #                default compiler is clang++ because GCC -O3 builds of
 #                delaunay_nativeforkjoin crash
 #  --timeout     kill a run after SECS seconds (needs `timeout` or `gtimeout`)
@@ -40,12 +45,13 @@ out="trace_results"
 grid=0
 keep_events=0
 window_ns=400
-bin="bin/delaunay_nativeforkjoin.log"
+algos="delaunay"
+bin=""
 build=0
 cxx="clang++"
 timeout_secs=""
 
-usage() { sed -n '2,32p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
+usage() { sed -n '2,37p' "$0" | sed 's/^# \{0,1\}//'; exit "${1:-0}"; }
 need() { [[ $# -ge 2 ]] || { echo "$1 needs a value" >&2; exit 1; }; }
 
 while [[ $# -gt 0 ]]; do
@@ -54,6 +60,7 @@ while [[ $# -gt 0 ]]; do
     --nmin)        need "$@"; nmin="$2"; shift 2 ;;
     --nmax)        need "$@"; nmax="$2"; shift 2 ;;
     --runs)        need "$@"; runs="$2"; shift 2 ;;
+    --algos)       need "$@"; algos="$2"; shift 2 ;;
     --out)         need "$@"; out="$2"; shift 2 ;;
     --window-ns)   need "$@"; window_ns="$2"; shift 2 ;;
     --bin)         need "$@"; bin="$2"; shift 2 ;;
@@ -77,12 +84,30 @@ to_int() { awk -v x="$1" 'BEGIN { printf "%d", x }'; }
 nmin=$(to_int "$nmin")
 nmax=$(to_int "$nmax")
 IFS=',' read -r -a proc_list <<< "$procs"
+IFS=',' read -r -a algo_list <<< "$algos"
 
-if [[ $build -eq 1 ]]; then
-  (cd "$bench_dir" && make "$bin" CXX="$cxx")
+# bin_list[i] is the binary for algo_list[i] (no associative arrays in macOS's bash 3.2)
+bin_list=()
+for algo in "${algo_list[@]}"; do
+  case "$algo" in
+    delaunay|reduce) ;;
+    *) echo "unknown algo $algo (expected delaunay or reduce)" >&2; exit 1 ;;
+  esac
+done
+if [[ -n "$bin" && ${#algo_list[@]} -ne 1 ]]; then
+  echo "--bin needs a single algo in --algos" >&2; exit 1
 fi
-[[ "$bin" = /* ]] || bin="$bench_dir/$bin"
-[[ -x "$bin" ]] || { echo "no executable at $bin (build it, or pass --build)" >&2; exit 1; }
+for algo in "${algo_list[@]}"; do
+  b="${bin:-bin/${algo}_nativeforkjoin.log}"
+  if [[ $build -eq 1 ]]; then
+    # the Makefile's targets are bare names (e.g. reduce_nativeforkjoin.log),
+    # built into INSTALL_PATH
+    (cd "$bench_dir" && make "$(basename "$b")" INSTALL_PATH="$(dirname "$b")" CXX="$cxx")
+  fi
+  [[ "$b" = /* ]] || b="$bench_dir/$b"
+  [[ -x "$b" ]] || { echo "no executable at $b (build it, or pass --build)" >&2; exit 1; }
+  bin_list+=("$b")
+done
 
 timeout_cmd=()
 if [[ -n "$timeout_secs" ]]; then
@@ -100,10 +125,12 @@ csv="$out/runs.csv"
 tmp_root="$(mktemp -d "${TMPDIR:-/tmp}/delaunay_nongreedy.XXXXXX")"
 trap 'rm -rf "$tmp_root"' EXIT
 
-algo="delaunay"
 nb_failed=0
 for (( n = nmin; n <= nmax; n *= 10 )); do
   for p in "${proc_list[@]}"; do
+   for (( a = 0; a < ${#algo_list[@]}; a++ )); do
+    algo="${algo_list[$a]}"
+    bin="${bin_list[$a]}"
     for (( run = 1; run <= runs; run++ )); do
       work="$tmp_root/work"
       rm -rf "$work"; mkdir -p "$work"
@@ -145,6 +172,7 @@ for (( n = nmin; n <= nmax; n *= 10 )); do
       if [[ $grid -eq 1 ]]; then cp "$work/log0.json" "$raw_dir/run$run.json"; fi
       if [[ $keep_events -eq 1 ]]; then mv "$work/log0.events.txt" "$raw_dir/run$run.events.txt"; fi
     done
+   done
   done
 done
 

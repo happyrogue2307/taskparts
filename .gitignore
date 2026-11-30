@@ -29,3 +29,6 @@
 
 # Emacs temp files
 *~
+
+# Benchmark binaries (the Makefile's INSTALL_PATH)
+benchmark/bin/

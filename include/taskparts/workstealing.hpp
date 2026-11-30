@@ -7,6 +7,9 @@
 #include "fixedcapacity.hpp"
 #include "scheduler.hpp"
 #include "hash.hpp"
+#ifdef TASKPARTS_STEAL_TIMING
+#include "steal_timing.hpp"
+#endif
 // Configuration of deque data structure (assuming non-elastic
 // work stealing).
 #ifndef TASKPARTS_ELASTIC_WORKSTEALING
@@ -106,7 +109,16 @@ public:
   static
   auto steal(size_t target_id) -> fiber_type* {
     auto& d = deques[target_id];
+#ifdef TASKPARTS_STEAL_TIMING
+    auto steal_start = steal_timing::now();
     auto r = d.steal();
+    auto steal_stop = steal_timing::now();
+    if (r.first != nullptr) {
+      steal_timing::record(steal_start, steal_stop);
+    }
+#else
+    auto r = d.steal();
+#endif
     auto f = r.first;
     if (r.second == deque_surplus_down) {
       elastic_type::decr_surplus(target_id);
